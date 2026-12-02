@@ -4,12 +4,15 @@ import type { Workspace } from "../editing/workspace.js";
 import { checkPlan, createPlan, MAX_CANDIDATES, readIssue } from "./plan.js";
 import { packPartition } from "./payload.js";
 import { readPolicy, type Partition, type SplitPolicy } from "./split.js";
+import type { QuantityWorkspace } from "../quantity/workspace.js";
+import type { QuantityLeakageReport } from "../quantity/leakage.js";
 
 export class Editions {
   constructor(
     private readonly corpus: Corpus,
     private readonly workspace: Workspace,
     private readonly clock: () => string,
+    private readonly quantities: QuantityWorkspace,
   ) {}
 
   private compile(policy: SplitPolicy) {
@@ -18,9 +21,15 @@ export class Editions {
     return createPlan(taxonomy, policy, candidates);
   }
 
+  private quantityReport(policy: SplitPolicy, plan: ReturnType<typeof createPlan>): QuantityLeakageReport {
+    return this.quantities.leakage(policy.taxonomy, plan);
+  }
+
   preview(value: unknown) {
-    const { fingerprint, manifest, blocks } = this.compile(readPolicy(value));
-    return { fingerprint, manifest, blocks, ready: blocks.length === 0 };
+    const policy = readPolicy(value);
+    const { fingerprint, manifest, blocks, rows } = this.compile(policy);
+    const quantity = this.quantityReport(policy, { rows } as ReturnType<typeof createPlan>);
+    return { fingerprint, manifest, blocks, quantity, ready: blocks.length === 0 };
   }
 
   issue(value: unknown, actor: string) {
@@ -31,6 +40,13 @@ export class Editions {
     const plan = this.compile(command.policy);
     checkPlan(plan, command.fingerprint);
     this.corpus.addRelease(command.id, actor, this.clock(), plan);
+    const quantityRows = plan.rows
+      .map((row) => {
+        const decision = this.corpus.quantityDecision(row.itemId, row.revision);
+        return decision ? { itemId: row.itemId, revision: row.revision, partition: row.partition, document: decision } : null;
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null);
+    this.corpus.addReleaseQuantity(command.id, quantityRows);
     return this.detail(command.id);
   }
 
@@ -54,5 +70,10 @@ export class Editions {
       conflict("release_withheld", "该发行含已撤回语料，请查阅发行清单并重新发行");
     }
     return packPartition(this.corpus.releaseRows(id, partition), release.manifest, partition);
+  }
+
+  quantityRows(id: string, partition: Partition) {
+    this.detail(id);
+    return this.corpus.releaseQuantity(id).filter((row) => row.partition === partition);
   }
 }

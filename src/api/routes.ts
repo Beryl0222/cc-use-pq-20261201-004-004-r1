@@ -1,6 +1,7 @@
 import { invalid, missing, Problem } from "../errors.js";
 import { choice, fields, id, integer } from "../input.js";
 import { queueOptions, type Actor, type Workspace } from "../editing/workspace.js";
+import { quantityPage, type QuantityWorkspace } from "../quantity/workspace.js";
 import type { Editions } from "../publication/editions.js";
 
 type Role = Actor["role"];
@@ -18,6 +19,7 @@ const publishers = ["publisher"] as const;
 const reviewers = ["reviewer", "adjudicator"] as const;
 const itemReaders = ["editor", "reviewer", "adjudicator", "publisher"] as const;
 const editionReaders = ["publisher", "reader"] as const;
+const quantityReaders = ["editor", "reviewer", "adjudicator", "publisher"] as const;
 
 function noQuery(query: Query): void {
   fields(query, []);
@@ -34,7 +36,11 @@ function numeric(input: string | undefined, label: string, min: number, max = Nu
 }
 
 export class Routes {
-  constructor(private readonly workspace: Workspace, private readonly editions: Editions) {}
+  constructor(
+    private readonly workspace: Workspace,
+    private readonly editions: Editions,
+    private readonly quantities: QuantityWorkspace,
+  ) {}
 
   match(method: string, path: string, query: Query): Route {
     const routes = this.at(path, query);
@@ -68,6 +74,18 @@ export class Routes {
       case "/v1/review-queue":
         return {
           GET: { roles: reviewers, execute: (actor) => this.workspace.queue(queueOptions(query), actor) },
+        };
+      case "/v1/quantity-queue":
+        return {
+          GET: { roles: reviewers, execute: (actor) => this.quantities.queue(queueOptions(query), actor) },
+        };
+      case "/v1/quantity-scan":
+        return {
+          POST: { roles: quantityReaders, mode: "preview", execute: (_, body) => {
+            noQuery(query);
+            const data = fields(body, ["itemId"], ["revision"]);
+            return this.quantities.scan(id(data.itemId, "问句编号"), body);
+          } },
         };
       case "/v1/variant-preview":
         return {
@@ -121,6 +139,41 @@ export class Routes {
           GET: { roles: itemReaders, execute: (actor) => {
             fields(query, [], ["revision"]);
             return this.workspace.detail(itemId, numeric(query.revision, "修订号", 1), actor);
+          } },
+        };
+      case "quantity":
+        return {
+          GET: { roles: quantityReaders, execute: (actor) => {
+            fields(query, [], ["revision"]);
+            return this.quantities.detail(itemId, numeric(query.revision, "修订号", 1), actor);
+          } },
+        };
+      case "quantity-votes":
+        return {
+          POST: { roles: ["reviewer"], mode: "write", status: 201, execute: (actor, body) => {
+            noQuery(query);
+            return this.quantities.vote(itemId, body, actor);
+          } },
+        };
+      case "quantity-decision":
+        return {
+          POST: { roles: ["adjudicator"], mode: "write", status: 201, execute: (actor, body) => {
+            noQuery(query);
+            return this.quantities.decide(itemId, body, actor);
+          } },
+        };
+      case "quantity-carry":
+        return {
+          POST: { roles: editors, mode: "write", status: 201, execute: (actor, body) => {
+            noQuery(query);
+            return this.quantities.carry(itemId, body, actor);
+          } },
+        };
+      case "quantity-lineage":
+        return {
+          GET: { roles: ["editor", "publisher"], execute: () => {
+            fields(query, [], ["after", "limit"]);
+            return this.quantities.lineage(itemId, quantityPage(query));
           } },
         };
       case "revisions":
@@ -193,6 +246,15 @@ export class Routes {
         GET: { roles: editionReaders, jsonLines: true, execute: () => {
           const data = fields(query, ["partition"]);
           return this.editions.export(itemId, choice(data.partition, "分区", ["train", "holdout"]));
+        } },
+      };
+    }
+    if (action === "quantity-rows") {
+      return {
+        GET: { roles: editionReaders, execute: () => {
+          const data = fields(query, ["partition"]);
+          const partition = choice(data.partition, "分区", ["train", "holdout"]);
+          return { release: itemId, partition, items: this.editions.quantityRows(itemId, partition) };
         } },
       };
     }

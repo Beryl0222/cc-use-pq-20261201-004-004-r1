@@ -7,6 +7,8 @@ import type { Candidate } from "../publication/groups.js";
 import type { MemberUse } from "../publication/lineage.js";
 import type { CorpusRow, Manifest, Plan } from "../publication/plan.js";
 import type { Partition } from "../publication/split.js";
+import type { CarryResult } from "../quantity/review.js";
+import type { QuantityAnnotation, QuantityDecision, QuantityVote } from "../quantity/model.js";
 import { initialize } from "./schema.js";
 
 interface QuestionRow {
@@ -291,6 +293,15 @@ export class Corpus {
     ).map(candidateOf);
   }
 
+  taxonomyQuestions(taxonomy: string, after: string, limit: number): Question[] {
+    return this.all<QuestionRow>(`
+      SELECT q.* FROM questions q
+      JOIN revisions r ON r.item = q.id AND r.number = q.latest
+      WHERE q.id > ? AND (? = '' OR r.taxonomy = ?)
+      ORDER BY q.id LIMIT ?
+    `, after, taxonomy, taxonomy, limit).map(questionOf);
+  }
+
   queue(role: "reviewer" | "adjudicator", actor: string, options: QueueOptions) {
     const counts = `(SELECT COUNT(*) FROM votes v WHERE v.item = q.id AND v.revision = q.latest)`;
     const self = `(SELECT COUNT(*) FROM votes v WHERE v.item = q.id AND v.revision = q.latest AND v.actor = ?)`;
@@ -354,5 +365,105 @@ export class Corpus {
       "SELECT document FROM release_rows WHERE release = ? AND partition = ? ORDER BY item",
       id, partition,
     ).map((row) => decode<CorpusRow>(row.document));
+  }
+
+  quantityVotes(item: string, revision: number): QuantityVote[] {
+    return this.all<{ actor: string; annotation: string }>(
+      "SELECT actor, annotation FROM quantity_votes WHERE item = ? AND revision = ? ORDER BY seat", item, revision,
+    ).map((record) => ({ actor: record.actor, annotation: decode<QuantityAnnotation>(record.annotation) }));
+  }
+
+  addQuantityVote(item: string, revision: number, seat: number, vote: QuantityVote): void {
+    this.run(
+      "INSERT INTO quantity_votes (item, revision, seat, actor, annotation) VALUES (?, ?, ?, ?, ?)",
+      item, revision, seat, vote.actor, JSON.stringify(vote.annotation),
+    );
+    this.touch(item);
+  }
+
+  quantityDecision(item: string, revision: number): QuantityDecision | undefined {
+    const row = this.one<{ document: string }>(
+      "SELECT document FROM quantity_decisions WHERE item = ? AND revision = ?", item, revision,
+    );
+    return row && decode<QuantityDecision>(row.document);
+  }
+
+  addQuantityDecision(item: string, revision: number, decision: QuantityDecision): void {
+    this.run("INSERT INTO quantity_decisions VALUES (?, ?, ?)", item, revision, JSON.stringify(decision));
+    this.touch(item);
+  }
+
+  addQuantityCarry(item: string, revision: number, inheritedFrom: number, carry: CarryResult): void {
+    this.run("INSERT INTO quantity_carries VALUES (?, ?, ?, ?)", item, revision, inheritedFrom, JSON.stringify(carry));
+  }
+
+  quantityCarry(item: string, revision: number): CarryResult | undefined {
+    const row = this.one<{ document: string }>(
+      "SELECT document FROM quantity_carries WHERE item = ? AND revision = ?", item, revision,
+    );
+    return row && decode<CarryResult>(row.document);
+  }
+
+  addReleaseQuantity(
+    release: string,
+    rows: { itemId: string; revision: number; partition: Partition; document: QuantityDecision }[],
+  ): void {
+    for (const row of rows) {
+      this.run("INSERT INTO release_quantity VALUES (?, ?, ?, ?, ?)",
+        release, row.itemId, row.revision, row.partition, JSON.stringify(row.document));
+    }
+  }
+
+  releaseQuantity(release: string): { itemId: string; revision: number; partition: Partition; decision: QuantityDecision }[] {
+    return this.all<{ item: string; revision: number; partition: Partition; document: string }>(
+      "SELECT item, revision, partition, document FROM release_quantity WHERE release = ? ORDER BY item", release,
+    ).map((row) => ({
+      itemId: row.item,
+      revision: row.revision,
+      partition: row.partition,
+      decision: decode<QuantityDecision>(row.document),
+    }));
+  }
+
+  quantityIssuances(itemId: string, after: string, limit: number) {
+    return this.all<{ release: string; revision: number; partition: Partition; issuedAt: string }>(`
+      SELECT q.release, q.revision, q.partition, rel.issued_at AS issuedAt
+      FROM release_quantity q JOIN releases rel ON rel.id = q.release
+      WHERE q.item = ? AND q.release > ? ORDER BY q.release LIMIT ?
+    `, itemId, after, limit);
+  }
+
+  // 累积训练台账：历次发行及本次计划中进入训练侧的数量决定，按问句取最新修订。
+  trainingLedger(taxonomy: string, currentRelease?: { id: string; rows: { itemId: string; revision: number; partition: Partition; decision: QuantityDecision }[] }) {
+    const rows = this.all<{ item: string; revision: number; document: string; issuedAt: string; release: string }>(`
+      SELECT q.item, q.revision, q.document, rel.issued_at AS issuedAt, q.release
+      FROM release_quantity q
+      JOIN releases rel ON rel.id = q.release
+      JOIN revisions r ON r.item = q.item AND r.number = q.revision
+      WHERE q.partition = 'train' AND r.taxonomy = ?
+      ORDER BY rel.issued_at, q.release, q.item
+    `, taxonomy);
+    const ledger = new Map<string, { itemId: string; revision: number; decision: QuantityDecision; release: string; issuedAt: string }>();
+    for (const row of rows) {
+      ledger.set(row.item, {
+        itemId: row.item,
+        revision: row.revision,
+        decision: decode<QuantityDecision>(row.document),
+        release: row.release,
+        issuedAt: row.issuedAt,
+      });
+    }
+    if (currentRelease) {
+      for (const row of currentRelease.rows.filter((entry) => entry.partition === "train")) {
+        ledger.set(row.itemId, {
+          itemId: row.itemId,
+          revision: row.revision,
+          decision: row.decision,
+          release: currentRelease.id,
+          issuedAt: "",
+        });
+      }
+    }
+    return [...ledger.values()];
   }
 }
